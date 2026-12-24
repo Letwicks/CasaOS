@@ -11,17 +11,20 @@
 package v1
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/IceWhaleTech/CasaOS-Common/utils/logger"
 	"github.com/IceWhaleTech/CasaOS-Common/utils/systemctl"
 	"github.com/labstack/echo/v4"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/IceWhaleTech/CasaOS/model"
 	"github.com/IceWhaleTech/CasaOS/pkg/samba"
@@ -67,9 +70,12 @@ func GetSambaSharesList(ctx echo.Context) error {
 }
 
 func PostSambaSharesCreate(ctx echo.Context) error {
-	shares := []model.Shares{}
-	ctx.Bind(&shares)
-	for _, v := range shares {
+	requests := []model.ShareRequest{}
+	if err := ctx.Bind(&requests); err != nil {
+		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS), Data: err.Error()})
+	}
+	names := map[string]bool{}
+	for _, v := range requests {
 		if v.Path == "" {
 			return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INSUFFICIENT_PERMISSIONS, Message: common_err.GetMsg(common_err.INSUFFICIENT_PERMISSIONS)})
 		}
@@ -79,20 +85,85 @@ func PostSambaSharesCreate(ctx echo.Context) error {
 		if len(service.MyService.Shares().GetSharesByPath(v.Path)) > 0 {
 			return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.SHARE_ALREADY_EXISTS, Message: common_err.GetMsg(common_err.SHARE_ALREADY_EXISTS)})
 		}
-		if len(service.MyService.Shares().GetSharesByPath(filepath.Base(v.Path))) > 0 {
+		if len(service.MyService.Shares().GetSharesByName(filepath.Base(v.Path))) > 0 || names[filepath.Base(v.Path)] {
 			return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.SHARE_NAME_ALREADY_EXISTS, Message: common_err.GetMsg(common_err.SHARE_NAME_ALREADY_EXISTS)})
 		}
+		names[filepath.Base(v.Path)] = true
+		if !isAnonymous(v) && !service.MyService.Shares().HasSharePassword() {
+			return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.PWD_IS_EMPTY, Message: common_err.GetMsg(common_err.PWD_IS_EMPTY)})
+		}
 	}
-	for _, v := range shares {
+	shares := []model.Shares{}
+	for _, v := range requests {
 		shareDBModel := model2.SharesDBModel{}
-		shareDBModel.Anonymous = true
+		shareDBModel.Anonymous = isAnonymous(v)
 		shareDBModel.Path = v.Path
 		shareDBModel.Name = filepath.Base(v.Path)
-		os.Chmod(v.Path, 0o777)
+		if shareDBModel.Anonymous {
+			os.Chmod(v.Path, 0o777)
+		}
 		service.MyService.Shares().CreateShare(shareDBModel)
+		shares = append(shares, model.Shares{Anonymous: shareDBModel.Anonymous, Path: v.Path})
 	}
 
 	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: shares})
+}
+
+// isAnonymous keeps shares open for clients that do not send the field, as they
+// were before password protected shares existed.
+func isAnonymous(request model.ShareRequest) bool {
+	return request.Anonymous == nil || *request.Anonymous
+}
+
+// PutSambaShare changes who can open an existing share.
+func PutSambaShare(ctx echo.Context) error {
+	request := model.ShareRequest{}
+	if err := ctx.Bind(&request); err != nil || request.Anonymous == nil {
+		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
+	}
+	if !*request.Anonymous && !service.MyService.Shares().HasSharePassword() {
+		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.PWD_IS_EMPTY, Message: common_err.GetMsg(common_err.PWD_IS_EMPTY)})
+	}
+	err := service.MyService.Shares().UpdateShareAccess(ctx.Param("id"), *request.Anonymous)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ctx.JSON(http.StatusNotFound, model.Result{Success: common_err.Record_NOT_EXIST, Message: common_err.GetMsg(common_err.Record_NOT_EXIST)})
+	}
+	if err != nil {
+		logger.Error("failed to update share access", zap.Error(err))
+		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
+	}
+	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
+}
+
+// GetSambaPassword returns the username for protected shares and whether its
+// password is set, never the password itself.
+func GetSambaPassword(ctx echo.Context) error {
+	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS), Data: map[string]interface{}{
+		"username":   service.ShareUsername,
+		"configured": service.MyService.Shares().HasSharePassword(),
+	}})
+}
+
+// PutSambaPassword sets the password for every protected share.
+func PutSambaPassword(ctx echo.Context) error {
+	request := model.SharePassword{}
+	if err := ctx.Bind(&request); err != nil {
+		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.INVALID_PARAMS, Message: common_err.GetMsg(common_err.INVALID_PARAMS)})
+	}
+	if !validSharePassword(request.Password) {
+		return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: common_err.PWD_IS_TOO_SIMPLE, Message: common_err.GetMsg(common_err.PWD_IS_TOO_SIMPLE)})
+	}
+	if err := service.MyService.Shares().SetSharePassword(request.Password); err != nil {
+		logger.Error("failed to set share password", zap.Error(err))
+		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
+	}
+	return ctx.JSON(common_err.SUCCESS, model.Result{Success: common_err.SUCCESS, Message: common_err.GetMsg(common_err.SUCCESS)})
+}
+
+// validSharePassword accepts 8 to 127 bytes, which smbpasswd supports, without
+// control characters, because smbpasswd reads one line.
+func validSharePassword(password string) bool {
+	return len(password) >= 8 && len(password) <= 127 && strings.IndexFunc(password, unicode.IsControl) == -1
 }
 
 func DeleteSambaShares(ctx echo.Context) error {
