@@ -76,7 +76,7 @@ func TestMountShares(t *testing.T) {
 
 func TestCifsOptions(t *testing.T) {
 	got := cifsOptions("ana", "a,b", "10.0.0.2", "1445")
-	if want := "ip=10.0.0.2,username=ana,port=1445,password=a,,b"; got != want {
+	if want := "ip=10.0.0.2,username=ana,file_mode=0777,dir_mode=0777,port=1445,password=a,,b"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
