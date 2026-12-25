@@ -8,9 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	url2 "net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,7 +31,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/h2non/filetype"
 )
 
 type ListReq struct {
@@ -72,8 +69,6 @@ var (
 			return true
 		},
 	}
-	conn *websocket.Conn
-	err  error
 )
 
 // @Summary 读取文件
@@ -153,7 +148,7 @@ func GetDownloadFile(ctx echo.Context) error {
 			Message: common_err.GetMsg(common_err.INVALID_PARAMS),
 		})
 	}
-	list := strings.Split(files, ",")
+	list := file.SplitPaths(files)
 	for _, v := range list {
 		if !file.Exists(v) {
 			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{
@@ -162,12 +157,8 @@ func GetDownloadFile(ctx echo.Context) error {
 			})
 		}
 	}
-	ctx.Request().Header.Add("Content-Type", "application/octet-stream")
-	ctx.Request().Header.Add("Content-Transfer-Encoding", "binary")
-	ctx.Request().Header.Add("Cache-Control", "no-cache")
 	// handles only single files not folders and multiple files
 	if len(list) == 1 {
-
 		filePath := list[0]
 		info, err := os.Stat(filePath)
 		if err != nil {
@@ -177,15 +168,8 @@ func GetDownloadFile(ctx echo.Context) error {
 			})
 		}
 		if !info.IsDir() {
-
-			// 打开文件
-			fileTmp, _ := os.Open(filePath)
-			defer fileTmp.Close()
-
-			// 获取文件的名称
-			fileName := path.Base(filePath)
-			ctx.Response().Header().Add("Content-Disposition", "attachment; filename*=utf-8''"+url2.PathEscape(fileName))
-			ctx.File(filePath)
+			ctx.Response().Header().Set("Content-Disposition", contentDisposition(filepath.Base(filePath)))
+			return ctx.File(filePath)
 		}
 	}
 
@@ -197,8 +181,15 @@ func GetDownloadFile(ctx echo.Context) error {
 		})
 	}
 
-	err = ar.Create(ctx.Response().Writer)
-	if err != nil {
+	commonDir := file.CommonPrefix(filepath.Separator, list...)
+	name := "_" + filepath.Base(commonDir) + extension
+
+	header := ctx.Response().Header()
+	header.Set("Content-Type", "application/octet-stream")
+	header.Set("Cache-Control", "no-cache")
+	header.Set("Content-Disposition", contentDisposition(name))
+
+	if err := ar.Create(ctx.Response()); err != nil {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{
 			Success: common_err.SERVICE_ERROR,
 			Message: common_err.GetMsg(common_err.SERVICE_ERROR),
@@ -206,20 +197,17 @@ func GetDownloadFile(ctx echo.Context) error {
 		})
 	}
 	defer ar.Close()
-	commonDir := file.CommonPrefix(filepath.Separator, list...)
 
-	currentPath := filepath.Base(commonDir)
-
-	name := "_" + currentPath
-	name += extension
-	ctx.Request().Header.Add("Content-Disposition", "attachment; filename*=utf-8''"+url.PathEscape(name))
 	for _, fname := range list {
-		err = file.AddFile(ar, fname, commonDir)
-		if err != nil {
-			log.Printf("Failed to archive %s: %v", fname, err)
+		if err := file.AddFile(ar, fname, commonDir); err != nil {
+			logger.Error("failed to archive", zap.Error(err), zap.String("path", fname))
 		}
 	}
 	return nil
+}
+
+func contentDisposition(name string) string {
+	return "attachment; filename*=utf-8''" + url.PathEscape(name)
 }
 
 func GetDownloadSingleFile(ctx echo.Context) error {
@@ -230,44 +218,15 @@ func GetDownloadSingleFile(ctx echo.Context) error {
 			Message: common_err.GetMsg(common_err.INVALID_PARAMS),
 		})
 	}
-	fileName := path.Base(filePath)
-	// c.Header("Content-Disposition", "inline")
-	ctx.Request().Header.Add("Content-Disposition", "attachment; filename*=utf-8''"+url2.PathEscape(fileName))
-
-	fi, err := os.Open(filePath)
-	if err != nil {
-		panic(err)
-	}
-
-	// We only have to pass the file header = first 261 bytes
-	buffer := make([]byte, 261)
-
-	_, _ = fi.Read(buffer)
-
-	kind, _ := filetype.Match(buffer)
-	if kind != filetype.Unknown {
-		ctx.Request().Header.Add("Content-Type", kind.MIME.Value)
-	}
-	node, err := os.Stat(filePath)
-	// Set the Last-Modified header to the timestamp
-	ctx.Request().Header.Add("Last-Modified", node.ModTime().UTC().Format(http.TimeFormat))
-
-	knownSize := node.Size() >= 0
-	if knownSize {
-		ctx.Request().Header.Add("Content-Length", strconv.FormatInt(node.Size(), 10))
-	}
-	http.ServeContent(ctx.Response().Writer, ctx.Request(), fileName, node.ModTime(), fi)
-	defer fi.Close()
-	fileTmp, err := os.Open(filePath)
-	if err != nil {
+	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{
 			Success: common_err.FILE_DOES_NOT_EXIST,
 			Message: common_err.GetMsg(common_err.FILE_DOES_NOT_EXIST),
 		})
 	}
-	defer fileTmp.Close()
-
-	return nil
+	ctx.Response().Header().Set("Content-Disposition", contentDisposition(filepath.Base(filePath)))
+	return ctx.File(filePath)
 }
 
 // @Summary 获取目录列表
@@ -528,7 +487,7 @@ func PostFileUpload(ctx echo.Context) error {
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
 		}
 
-		out, err := os.OpenFile(tempDir+chunkNumber, os.O_WRONLY|os.O_CREATE, 0o644)
+		out, err := os.OpenFile(tempDir+chunkNumber, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
 			logger.Error("error when trying to open `"+tempDir+chunkNumber+"` for creation", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
@@ -560,7 +519,7 @@ func PostFileUpload(ctx echo.Context) error {
 			}()
 		}
 	} else {
-		out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o644)
+		out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
 			logger.Error("error when trying to open `"+path+"` for creation", zap.Error(err))
 			return ctx.JSON(http.StatusInternalServerError, model.Result{Success: common_err.SERVICE_ERROR, Message: err.Error()})
@@ -747,7 +706,6 @@ func PutFileContent(ctx echo.Context) error {
 	if err != nil {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.FILE_DELETE_ERROR, Message: common_err.GetMsg(common_err.FILE_DELETE_ERROR), Data: err})
 	}
-	os.OpenFile(fi.FilePath, os.O_CREATE, fm)
 	err = file.WriteToFullPath([]byte(fi.FileContent), fi.FilePath, fm)
 	if err != nil {
 		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
@@ -775,19 +733,9 @@ func GetFileImage(ctx echo.Context) error {
 		if err != nil {
 			return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 		}
-		ctx.Response().Writer.Write(f)
+		return ctx.Blob(http.StatusOK, http.DetectContentType(f), f)
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
-	}
-	defer f.Close()
-	data, err := ioutil.ReadAll(f)
-	if err != nil {
-		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
-	}
-	ctx.Response().Writer.Write(data)
-	return nil
+	return ctx.File(path)
 }
 
 func DeleteOperateFileOrDir(ctx echo.Context) error {
@@ -872,7 +820,8 @@ func ConnectWebSocket(ctx echo.Context) error {
 	// peerModel := service.MyService.Peer().GetPeerByUserAgent(ctx.Request().UserAgent())
 	peerModel := model2.PeerDriveDBModel{}
 	name := service.GetName(request)
-	if conn, err = upgraderFile.Upgrade(writer, request, writer.Header()); err != nil {
+	conn, err := upgraderFile.Upgrade(writer, request, writer.Header())
+	if err != nil {
 		log.Println(err)
 	}
 	client := &Client{handler: &handler, conn: conn, send: make(chan []byte, 256), ID: service.GetPeerId(request, key), IP: service.GetIP(request), Name: name, RtcSupported: true, TimerId: 0, LastBeat: time.Now()}
