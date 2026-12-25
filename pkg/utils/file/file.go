@@ -428,6 +428,20 @@ func GetCompressionAlgorithm(t string) (string, archiver.Writer, error) {
 	}
 }
 
+// SplitPaths splits a comma separated list of absolute paths. The paths
+// themselves may contain commas.
+func SplitPaths(list string) []string {
+	paths := []string{}
+	for _, part := range strings.Split(list, ",") {
+		if len(paths) > 0 && !strings.HasPrefix(part, "/") {
+			paths[len(paths)-1] += "," + part
+		} else {
+			paths = append(paths, part)
+		}
+	}
+	return paths
+}
+
 func AddFile(ar archiver.Writer, path, commonPath string) error {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -467,7 +481,11 @@ func AddFile(ar archiver.Writer, path, commonPath string) error {
 		}
 
 		for _, name := range names {
-			err = AddFile(ar, filepath.Join(path, name), commonPath)
+			child := filepath.Join(path, name)
+			if isLoop(child) {
+				continue
+			}
+			err = AddFile(ar, child, commonPath)
 			if err != nil {
 				log.Printf("Failed to archive %v", err)
 			}
@@ -475,6 +493,23 @@ func AddFile(ar archiver.Writer, path, commonPath string) error {
 	}
 
 	return nil
+}
+
+// isLoop tells whether path is a link to a folder that contains it.
+func isLoop(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	return parent == target || strings.HasPrefix(parent, strings.TrimSuffix(target, "/")+"/")
 }
 
 func CommonPrefix(sep byte, paths ...string) string {
