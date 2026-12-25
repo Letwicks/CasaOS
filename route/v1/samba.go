@@ -264,11 +264,11 @@ func PostSambaConnectionsCreate(ctx echo.Context) error {
 	if err := service.ReleaseMountPoints(baseHostPath, service.MyService.Connections().UnmountSmaba); err != nil {
 		logger.Error("failed to release network mount points", zap.Error(err), zap.String("path", baseHostPath))
 	}
-	file.IsNotExistMkDir(baseHostPath)
-	for _, v := range directories {
-		mountPoint := baseHostPath + "/" + v
-		file.IsNotExistMkDir(mountPoint)
-		service.MyService.Connections().MountSmaba(connectionDBModel.Username, connectionDBModel.Host, v, connectionDBModel.Port, mountPoint, connectionDBModel.Password)
+	err = service.MountShares(baseHostPath, directories, func(share, mountPoint string) error {
+		return service.MyService.Connections().MountSmaba(connection.Username, connection.Host, share, connection.Port, mountPoint, connection.Password)
+	})
+	if err != nil {
+		return ctx.JSON(common_err.SERVICE_ERROR, model.Result{Success: common_err.SERVICE_ERROR, Message: common_err.GetMsg(common_err.SERVICE_ERROR), Data: err.Error()})
 	}
 
 	service.MyService.Connections().CreateConnection(&connectionDBModel)

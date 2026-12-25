@@ -13,14 +13,17 @@ package service
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 
-	"github.com/IceWhaleTech/CasaOS/pkg/samba"
+	"github.com/IceWhaleTech/CasaOS-Common/utils/logger"
 	"github.com/IceWhaleTech/CasaOS/service/model"
 	model2 "github.com/IceWhaleTech/CasaOS/service/model"
 	"github.com/moby/sys/mount"
 	"github.com/moby/sys/mountinfo"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 	"gorm.io/gorm"
 )
@@ -68,16 +71,32 @@ func (s *connectionsStruct) DeleteConnection(id string) {
 }
 
 func (s *connectionsStruct) MountSmaba(username, host, directory, port, mountPoint, password string) error {
-	err := unix.Mount(
-		fmt.Sprintf("//%s/%s", host, directory),
-		mountPoint,
-		"cifs",
-		unix.MS_NOATIME|unix.MS_NODEV|unix.MS_NOSUID,
-		samba.MountOptions(username, password, port),
-	)
-	return err
-	// str := command2.ExecResultStr("source " + config.AppInfo.ShellPath + "/helper.sh ;MountCIFS " + username + " " + host + " " + directory + " " + port + " " + mountPoint + " " + password)
-	// return str
+	ip, err := net.ResolveIPAddr("ip", host)
+	if err != nil {
+		return err
+	}
+	source := fmt.Sprintf("//%s/%s", host, directory)
+	options := cifsOptions(username, password, ip.String(), port)
+	const flags = unix.MS_NOATIME | unix.MS_NODEV | unix.MS_NOSUID
+
+	// Without a character set, some systems show names with accents or in other
+	// scripts as garbage. Not every kernel includes utf8.
+	if err := unix.Mount(source, mountPoint, "cifs", flags, options+",iocharset=utf8"); err == nil {
+		return nil
+	}
+	return unix.Mount(source, mountPoint, "cifs", flags, options)
+}
+
+// cifsOptions returns the options that the kernel needs to mount a share. The
+// kernel does not look up host names, so it needs the address.
+func cifsOptions(username, password, ip, port string) string {
+	options := []string{"ip=" + ip, "username=" + username}
+	if port != "" {
+		options = append(options, "port="+port)
+	}
+	// In a password, two commas stand for one comma.
+	options = append(options, "password="+strings.ReplaceAll(password, ",", ",,"))
+	return strings.Join(options, ",")
 }
 
 func (s *connectionsStruct) UnmountSmaba(mountPoint string) error {
@@ -122,6 +141,44 @@ func unmountAll(path string, unmount func(mountPoint string) error) error {
 			return err
 		}
 	}
+}
+
+// MountShares mounts shares below baseHostPath, unless they are mounted already.
+// It leaves no folder behind for a share it cannot mount, because an empty
+// folder looks like an empty share. Failures are usual, since a server also lists
+// shares that the user cannot open, so they are only an error if nothing works.
+func MountShares(baseHostPath string, shares []string, mountShare func(share, mountPoint string) error) error {
+	mounted := 0
+	var errs []error
+	for _, share := range shares {
+		if strings.HasSuffix(share, "$") {
+			continue // administrative
+		}
+		mountPoint := filepath.Join(baseHostPath, share)
+		if isMounted, _ := mountinfo.Mounted(mountPoint); isMounted {
+			mounted++
+			continue
+		}
+		if err := os.MkdirAll(mountPoint, 0o755); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := mountShare(share, mountPoint); err != nil {
+			errs = append(errs, fmt.Errorf("mount %s: %w", mountPoint, err))
+			_ = os.Remove(mountPoint)
+			continue
+		}
+		mounted++
+	}
+	err := errors.Join(errs...)
+	if err != nil {
+		logger.Error("some network shares were not mounted", zap.Error(err))
+	}
+	if mounted > 0 {
+		return nil
+	}
+	_ = os.Remove(baseHostPath)
+	return err
 }
 
 func NewConnectionsService(db *gorm.DB) ConnectionsService {
