@@ -13,6 +13,7 @@ package samba
 import (
 	"errors"
 	"net"
+	"time"
 
 	"github.com/hirochachacha/go-smb2"
 )
@@ -50,7 +51,7 @@ func ConnectSambaService(host, port, username, password, directory string) error
 
 //get share name list
 func GetSambaSharesList(host, port, username, password string) ([]string, error) {
-	conn, err := net.Dial("tcp", host+":"+port)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 10*time.Second)
 	if err != nil {
 		return nil, err
 	}

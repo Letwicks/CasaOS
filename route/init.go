@@ -71,8 +71,33 @@ func InitInfo() {
 
 func InitNetworkMount() {
 	time.Sleep(time.Second * 10)
-	connections := service.MyService.Connections().GetConnectionsList()
-	for _, v := range connections {
+	pending := map[uint]bool{}
+	for _, connection := range service.MyService.Connections().GetConnectionsList() {
+		pending[connection.ID] = true
+	}
+	mountConnections(pending)
+
+	err := service.MyService.Storage().CheckAndMountAll()
+	if err != nil {
+		logger.Error("mount storage err", zap.Any("err", err))
+	}
+
+	// After a power cut, a server can take longer to start than CasaOS.
+	for wait := time.Minute; len(pending) > 0; wait = min(wait*2, 30*time.Minute) {
+		time.Sleep(wait)
+		mountConnections(pending)
+	}
+}
+
+// mountConnections mounts the shares of the pending connections and removes from
+// pending the ones that are done or were deleted.
+func mountConnections(pending map[uint]bool) {
+	listed := map[uint]bool{}
+	for _, v := range service.MyService.Connections().GetConnectionsList() {
+		listed[v.ID] = true
+		if !pending[v.ID] {
+			continue
+		}
 		connection := service.MyService.Connections().GetConnectionByID(fmt.Sprint(v.ID))
 		directories, err := samba.GetSambaSharesList(connection.Host, connection.Port, connection.Username, connection.Password)
 		if err != nil {
@@ -85,24 +110,20 @@ func InitNetworkMount() {
 		if err := service.ReleaseMountPoints(baseHostPath, service.MyService.Connections().UnmountSmaba); err != nil {
 			logger.Error("failed to release network mount points", zap.Error(err), zap.String("path", baseHostPath))
 		}
-
-		file.IsNotExistMkDir(baseHostPath)
-		for _, v := range directories {
-			mountPoint := baseHostPath + "/" + v
-			if service.IsMounted(mountPoint) {
-				continue // still in use, the share is available there
-			}
-			file.IsNotExistMkDir(mountPoint)
-			if err := service.MyService.Connections().MountSmaba(connection.Username, connection.Host, v, connection.Port, mountPoint, connection.Password); err != nil {
-				logger.Error("failed to mount network share", zap.Error(err), zap.String("path", mountPoint))
-			}
+		err = service.MountShares(baseHostPath, directories, func(share, mountPoint string) error {
+			return service.MyService.Connections().MountSmaba(connection.Username, connection.Host, share, connection.Port, mountPoint, connection.Password)
+		})
+		if err != nil {
+			continue // logged by MountShares
 		}
 		connection.Directories = strings.Join(directories, ",")
 		service.MyService.Connections().UpdateConnection(&connection)
+		delete(pending, v.ID)
 	}
-	err := service.MyService.Storage().CheckAndMountAll()
-	if err != nil {
-		logger.Error("mount storage err", zap.Any("err", err))
+	for id := range pending {
+		if !listed[id] {
+			delete(pending, id)
+		}
 	}
 }
 func InitZerotier() {

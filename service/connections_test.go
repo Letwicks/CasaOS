@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/IceWhaleTech/CasaOS-Common/utils/logger"
 	"gotest.tools/assert"
 )
 
@@ -40,4 +41,42 @@ func TestReleaseMountPointsKeepsLocalFiles(t *testing.T) {
 	_, err := os.Stat(local)
 	assert.NilError(t, err)
 	assert.NilError(t, ReleaseMountPoints(filepath.Join(base, "missing"), nil))
+}
+
+func TestMountShares(t *testing.T) {
+	logger.LogInitConsoleOnly()
+	base := filepath.Join(t.TempDir(), "host")
+	mountOnly := func(names ...string) func(share, mountPoint string) error {
+		return func(share, mountPoint string) error {
+			for _, name := range names {
+				if share == name {
+					return nil
+				}
+			}
+			return errors.New("permission denied")
+		}
+	}
+
+	if err := MountShares(base, []string{"photos", "private", "IPC$"}, mountOnly("photos")); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(base)
+	if len(entries) != 1 || entries[0].Name() != "photos" {
+		t.Fatalf("got %v", entries)
+	}
+
+	base = filepath.Join(t.TempDir(), "other")
+	if err := MountShares(base, []string{"photos"}, mountOnly()); err == nil {
+		t.Fatal("a server without any usable share must be an error")
+	}
+	if _, err := os.Stat(base); !os.IsNotExist(err) {
+		t.Fatal("an empty folder was left")
+	}
+}
+
+func TestCifsOptions(t *testing.T) {
+	got := cifsOptions("ana", "a,b", "10.0.0.2", "1445")
+	if want := "ip=10.0.0.2,username=ana,port=1445,password=a,,b"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
 }
