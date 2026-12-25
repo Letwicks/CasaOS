@@ -126,7 +126,7 @@ func shareConflict(ctx echo.Context, anonymous bool, path string) error {
 	if anonymous {
 		code = common_err.SHARE_HAS_PROTECTED_SHARE
 	}
-	return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: code, Message: common_err.GetMsg(code) + ": " + path, Data: path})
+	return ctx.JSON(common_err.CLIENT_ERROR, model.Result{Success: code, Message: common_err.GetMsg(code), Data: path})
 }
 
 // PutSambaShare changes who can open an existing share.
