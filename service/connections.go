@@ -90,7 +90,9 @@ func (s *connectionsStruct) MountSmaba(username, host, directory, port, mountPoi
 // cifsOptions returns the options that the kernel needs to mount a share. The
 // kernel does not look up host names, so it needs the address.
 func cifsOptions(username, password, ip, port string) string {
-	options := []string{"ip=" + ip, "username=" + username}
+	// By default only root can write, and most apps run as another user. The
+	// server still limits what the connected account may change.
+	options := []string{"ip=" + ip, "username=" + username, "file_mode=0777", "dir_mode=0777"}
 	if port != "" {
 		options = append(options, "port="+port)
 	}
