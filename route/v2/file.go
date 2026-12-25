@@ -4,8 +4,10 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/IceWhaleTech/CasaOS-Common/utils/logger"
 	"github.com/IceWhaleTech/CasaOS/codegen"
 	"github.com/labstack/echo/v4"
+	"go.uber.org/zap"
 )
 
 // Path: route/v2/file.go
@@ -25,7 +27,7 @@ func (c *CasaOS) CheckUploadChunk(ctx echo.Context, params codegen.CheckUploadCh
 		return ctx.NoContent(http.StatusBadRequest)
 	}
 
-	err = c.fileUploadService.TestChunk(ctx, identifier, chunkNumber)
+	err = c.fileUploadService.TestChunk(ctx, ctx.QueryParam("path"), ctx.QueryParam("relativePath"), identifier, chunkNumber)
 	if err != nil {
 		return ctx.NoContent(http.StatusNoContent)
 	}
@@ -80,7 +82,9 @@ func (c *CasaOS) PostUploadFile(ctx echo.Context) error {
 		bin,
 	)
 	if err != nil {
-		return ctx.JSON(http.StatusInternalServerError, err)
+		logger.Error("failed to upload file", zap.Error(err), zap.String("path", path), zap.String("relativePath", relativePath))
+		message := err.Error()
+		return ctx.JSON(http.StatusInternalServerError, codegen.ResponseInternalServerError{Message: &message})
 	}
 	return ctx.NoContent(http.StatusOK)
 }
