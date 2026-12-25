@@ -30,7 +30,6 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
-
 )
 
 type ListReq struct {
