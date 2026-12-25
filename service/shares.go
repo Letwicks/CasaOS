@@ -274,14 +274,25 @@ func sambaOptions(config string) map[string][]string {
 	return options
 }
 
-// IsNameReserved tells whether a section of the samba configuration, outside of
-// the shares of CasaOS, already uses the name.
+// IsNameReserved tells whether samba already has a section with this name.
 func (s *sharesStruct) IsNameReserved(name string) bool {
-	content, err := os.ReadFile(sambaConfigPath)
-	if err != nil && !os.IsNotExist(err) {
-		logger.Error("failed to read the samba config", zap.Error(err), zap.String("path", sambaConfigPath))
+	return hasSambaSection(readSambaConfig(sambaConfigPath), name)
+}
+
+// readSambaConfig returns the configuration with the files that it includes.
+func readSambaConfig(path string) string {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logger.Error("failed to read the samba config", zap.Error(err), zap.String("path", path))
+		}
+		return ""
 	}
-	return hasSambaSection(string(content), name)
+	resolved, err := exec.Command("testparm", "-s", path).Output()
+	if err != nil {
+		logger.Error("failed to resolve the samba config", zap.Error(err), zap.String("path", path))
+	}
+	return string(content) + "\n" + string(resolved)
 }
 
 func hasSambaSection(config, name string) bool {

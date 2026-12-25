@@ -2,6 +2,7 @@ package service
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,4 +57,18 @@ func TestHasSambaSection(t *testing.T) {
 	require.True(t, hasSambaSection("", "Global"))
 	require.False(t, hasSambaSection(config, "Old"))
 	require.False(t, hasSambaSection(config, "path"))
+}
+
+func TestReadSambaConfigFollowsIncludes(t *testing.T) {
+	if _, err := exec.LookPath("testparm"); err != nil {
+		t.Skip("samba is not installed")
+	}
+	dir := t.TempDir()
+	main, included := filepath.Join(dir, "smb.conf"), filepath.Join(dir, "more.conf")
+	require.NoError(t, os.WriteFile(included, []byte("[Music]\n   path = /music\n"), 0o644))
+	require.NoError(t, os.WriteFile(main, []byte("[global]\n   include = "+included+"\n"), 0o644))
+
+	require.True(t, hasSambaSection(readSambaConfig(main), "music"))
+	require.False(t, hasSambaSection(readSambaConfig(main), "photos"))
+	require.Empty(t, readSambaConfig(filepath.Join(dir, "missing")))
 }
