@@ -11,14 +11,18 @@
 package service
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/IceWhaleTech/CasaOS-Common/utils/command"
+	"github.com/IceWhaleTech/CasaOS-Common/utils/logger"
 	"github.com/IceWhaleTech/CasaOS/pkg/config"
 	"github.com/IceWhaleTech/CasaOS/pkg/utils/file"
 	"github.com/IceWhaleTech/CasaOS/service/model"
 	model2 "github.com/IceWhaleTech/CasaOS/service/model"
+	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
@@ -30,6 +34,7 @@ type SharesService interface {
 	DeleteShare(id string)
 	UpdateConfigFile()
 	InitSambaConfig()
+	IsNameReserved(name string) bool
 	DeleteShareByPath(path string)
 }
 
@@ -96,15 +101,100 @@ force user = root
 	command.OnlyExec("source " + config.AppInfo.ShellPath + "/helper.sh ;RestartSMBD")
 }
 
+// InitSambaConfig makes samba read the shares of CasaOS. A configuration that
+// already exists is kept, so the shares it defines go on working.
 func (s *sharesStruct) InitSambaConfig() {
-	if file.Exists("/etc/samba/smb.conf") {
-		str := file.ReadLine(1, "/etc/samba/smb.conf")
-		if strings.Contains(str, "# Copyright (c) 2021-2022 CasaOS Inc. All rights reserved.") {
-			return
+	if err := initSambaConfig(sambaConfigPath); err != nil {
+		logger.Error("failed to prepare the samba config", zap.Error(err), zap.String("path", sambaConfigPath))
+	}
+}
+
+func initSambaConfig(path string) error {
+	content, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
 		}
-		file.MoveFile("/etc/samba/smb.conf", "/etc/samba/smb.conf.bak")
-		smbConf := ""
-		smbConf += `# Copyright (c) 2021-2022 CasaOS Inc. All rights reserved.
+		return os.WriteFile(path, []byte(defaultSambaConfig), 0o644)
+	}
+	if err != nil {
+		return err
+	}
+	options := sambaOptions(string(content))
+	for _, value := range options["include"] {
+		if value == sharesConfigPath {
+			return nil
+		}
+	}
+
+	addition := "\n\n# Added by CasaOS: the folders shared in the Files app.\n[global]\n"
+	if len(options["maptoguest"]) == 0 {
+		addition += "   map to guest = bad user\n" // without it, open shares ask for a password
+	}
+	addition += "   include = " + sharesConfigPath + "\n"
+
+	if backup := path + ".bak"; !file.Exists(backup) {
+		if err := os.WriteFile(backup, content, 0o600); err != nil {
+			return err
+		}
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(addition)
+	return errors.Join(err, f.Close())
+}
+
+// sambaOptions returns the values of every option in a samba configuration.
+// Samba ignores case and spaces in the names.
+func sambaOptions(config string) map[string][]string {
+	options := map[string][]string{}
+	for _, line := range strings.Split(config, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if name, value, ok := strings.Cut(line, "="); ok {
+			name = strings.ToLower(strings.Join(strings.Fields(name), ""))
+			options[name] = append(options[name], strings.Trim(strings.TrimSpace(value), `"`))
+		}
+	}
+	return options
+}
+
+// IsNameReserved tells whether a section of the samba configuration, outside of
+// the shares of CasaOS, already uses the name.
+func (s *sharesStruct) IsNameReserved(name string) bool {
+	content, err := os.ReadFile(sambaConfigPath)
+	if err != nil && !os.IsNotExist(err) {
+		logger.Error("failed to read the samba config", zap.Error(err), zap.String("path", sambaConfigPath))
+	}
+	return hasSambaSection(string(content), name)
+}
+
+func hasSambaSection(config, name string) bool {
+	for _, special := range []string{"global", "homes", "printers"} {
+		if strings.EqualFold(name, special) {
+			return true
+		}
+	}
+	for _, line := range strings.Split(config, "\n") {
+		line = strings.TrimSpace(line)
+		if section, _, ok := strings.Cut(strings.TrimPrefix(line, "["), "]"); ok && strings.HasPrefix(line, "[") && strings.EqualFold(strings.TrimSpace(section), name) {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	sambaConfigPath  = "/etc/samba/smb.conf"
+	sharesConfigPath = "/etc/samba/smb.casa.conf"
+)
+
+// defaultSambaConfig is only used if samba has no configuration.
+const defaultSambaConfig = `# Copyright (c) 2021-2022 CasaOS Inc. All rights reserved.
 #
 #
 #                          ______     _______
@@ -152,9 +242,6 @@ func (s *sharesStruct) InitSambaConfig() {
    fruit:delete_empty_adfiles = yes
    map to guest = bad user
    include=/etc/samba/smb.casa.conf`
-		file.WriteToPath([]byte(smbConf), "/etc/samba", "smb.conf")
-	}
-}
 
 func NewSharesService(db *gorm.DB) SharesService {
 	return &sharesStruct{db: db}
