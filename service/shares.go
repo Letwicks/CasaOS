@@ -42,6 +42,7 @@ type SharesService interface {
 	UpdateShareAccess(id string, anonymous bool) error
 	SetSharePassword(password string) error
 	HasSharePassword() bool
+	FindAccessConflict(path string, anonymous bool, pending ...model2.SharesDBModel) (conflict string)
 }
 
 type sharesStruct struct {
@@ -124,6 +125,45 @@ force user = root
 `
 	}
 	return configStr
+}
+
+// FindAccessConflict returns the path of a share that would let anyone reach a
+// protected folder if path were shared with this access: an open share above a
+// protected one, or a protected share below an open one. Without a conflict it
+// returns an empty string. pending are shares that are about to be created.
+func (s *sharesStruct) FindAccessConflict(path string, anonymous bool, pending ...model2.SharesDBModel) string {
+	return findAccessConflict(append(s.GetSharesList(), pending...), path, anonymous)
+}
+
+func findAccessConflict(shares []model2.SharesDBModel, path string, anonymous bool) string {
+	target := realPath(path)
+	for _, share := range shares {
+		if share.Anonymous == anonymous {
+			continue
+		}
+		current := realPath(share.Path)
+		open, protected := current, target
+		if anonymous {
+			open, protected = target, current
+		}
+		if open != protected && isInside(protected, open) {
+			return share.Path
+		}
+	}
+	return ""
+}
+
+// realPath resolves symbolic links, which samba follows inside a share.
+func realPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
+}
+
+func isInside(path, parent string) bool {
+	relative, err := filepath.Rel(parent, path)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, "../")
 }
 
 // UpdateShareAccess opens a share to everyone on the network or restricts it to

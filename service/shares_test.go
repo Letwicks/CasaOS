@@ -1,6 +1,8 @@
 package service
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -25,4 +27,27 @@ func TestSharesConfigAccess(t *testing.T) {
 	assert.Assert(t, strings.Contains(protected, "guest ok = No"))
 	assert.Assert(t, strings.Contains(protected, "valid users = "+ShareUsername))
 	assert.Assert(t, !strings.Contains(protected, "guest ok = Yes"))
+}
+
+func TestFindAccessConflict(t *testing.T) {
+	root := t.TempDir()
+	private := filepath.Join(root, "data", "private")
+	assert.NilError(t, os.MkdirAll(private, 0o755))
+	assert.NilError(t, os.Mkdir(filepath.Join(root, "data2"), 0o755))
+	link := filepath.Join(root, "link")
+	assert.NilError(t, os.Symlink(private, link))
+	data := filepath.Join(root, "data")
+
+	open := []model2.SharesDBModel{{Path: data, Anonymous: true}}
+	protected := []model2.SharesDBModel{{Path: private, Anonymous: false}}
+
+	assert.Equal(t, findAccessConflict(open, private, false), data)
+	assert.Equal(t, findAccessConflict(open, link, false), data)
+	assert.Equal(t, findAccessConflict(open, filepath.Join(root, "data2"), false), "")
+	assert.Equal(t, findAccessConflict(open, private, true), "")
+	assert.Equal(t, findAccessConflict(open, data, false), "")
+
+	assert.Equal(t, findAccessConflict(protected, data, true), private)
+	assert.Equal(t, findAccessConflict(protected, "/", true), private)
+	assert.Equal(t, findAccessConflict(protected, data, false), "")
 }
