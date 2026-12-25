@@ -1,6 +1,7 @@
 package file
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,9 +13,11 @@ func TestCopyFileWrappers(t *testing.T) {
 		copy func(string, string, string) error
 	}{
 		{"directory", func(src, dst, style string) error {
-			return CopyFile(src, filepath.Dir(dst), style)
+			return CopyFile(context.Background(), src, filepath.Dir(dst), style)
 		}},
-		{"exact", CopySingleFile},
+		{"exact", func(src, dst, style string) error {
+			return CopySingleFile(context.Background(), src, dst, style)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

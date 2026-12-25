@@ -3,6 +3,7 @@ package file
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"mime/multipart"
 	"os"
 	"path"
+	path2 "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -202,113 +204,145 @@ func ReadFullFile(path string) []byte {
 	return content
 }
 
-// File copies a single file from src to dst
-func CopyFile(src, dst, style string) error {
-	lastPath := src[strings.LastIndex(src, "/")+1:]
-	if !strings.HasSuffix(dst, "/") {
-		dst += "/"
+// CopyFile copies a single file into the folder dst.
+func CopyFile(ctx context.Context, src, dst, style string) error {
+	return CopySingleFile(ctx, src, filepath.Join(dst, filepath.Base(src)), style)
+}
+
+// CopySingleFile copies src to the exact path dst. If it fails, it removes the
+// incomplete copy.
+func CopySingleFile(ctx context.Context, src, dst, style string) (err error) {
+	srcinfo, err := os.Stat(src)
+	if err != nil {
+		return err
 	}
-	return copyFileContents(src, dst+lastPath, style)
-}
-
-// CopySingleFile copies src to the exact destination path.
-func CopySingleFile(src, dst, style string) error {
-	return copyFileContents(src, dst, style)
-}
-
-func copyFileContents(src, dst, style string) error {
-	var err error
-	var srcfd *os.File
-	var dstfd *os.File
-	var srcinfo os.FileInfo
-
-	if Exists(dst) {
+	if !srcinfo.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src) // reading a pipe would block forever
+	}
+	if dstinfo, err := os.Stat(dst); err == nil {
+		if os.SameFile(srcinfo, dstinfo) {
+			return nil // removing dst would remove the source
+		}
 		if style == "skip" {
 			return nil
-		} else {
-			os.Remove(dst)
 		}
 	}
 
-	if srcfd, err = os.Open(src); err != nil {
+	srcfd, err := os.Open(src)
+	if err != nil {
 		return err
 	}
 	defer srcfd.Close()
 
-	if dstfd, err = os.Create(dst); err != nil {
+	os.Remove(dst)
+	dstfd, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
 		return err
 	}
-	defer dstfd.Close()
+	_, err = io.Copy(dstfd, &contextReader{ctx: ctx, r: srcfd})
+	if closeErr := dstfd.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(dst)
+		return err
+	}
+	// Some file systems, such as exFAT, have no permissions to set.
+	_ = os.Chmod(dst, srcinfo.Mode())
+	return nil
+}
 
-	if _, err = io.Copy(dstfd, srcfd); err != nil {
-		return err
+// contextReader stops a copy when ctx is cancelled.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r *contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
 	}
-	if srcinfo, err = os.Stat(src); err != nil {
-		return err
+	return r.r.Read(p)
+}
+
+// Contains tells whether path is parent or is somewhere below it, after
+// resolving symbolic links.
+func Contains(parent, path string) bool {
+	relative, err := filepath.Rel(realPath(parent), realPath(path))
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, "../")
+}
+
+func realPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
 	}
-	return os.Chmod(dst, srcinfo.Mode())
+	return filepath.Clean(path)
 }
 
 // Check for duplicate file names
 func GetNoDuplicateFileName(fullPath string) string {
-	dirPath, fileName := filepath.Split(fullPath)
-	fileSuffix := path.Ext(fileName)
+	path, fileName := filepath.Split(fullPath)
+	fileSuffix := path2.Ext(fileName)
 	filenameOnly := strings.TrimSuffix(fileName, fileSuffix)
 	for i := 0; Exists(fullPath); i++ {
-		fullPath = path.Join(dirPath, filenameOnly+"("+strconv.Itoa(i+1)+")"+fileSuffix)
+		fullPath = path2.Join(path, filenameOnly+"("+strconv.Itoa(i+1)+")"+fileSuffix)
 	}
 	return fullPath
 }
 
-// Dir copies a whole directory recursively
-func CopyDir(src string, dst string, style string) error {
-	var err error
-	var fds []os.FileInfo
-	var srcinfo os.FileInfo
-
-	if srcinfo, err = os.Stat(src); err != nil {
+// CopyDir copies the file or folder src into the folder dst. It goes on after a
+// failure and returns every error, so a nil error means that all was copied.
+func CopyDir(ctx context.Context, src string, dst string, style string) error {
+	srcinfo, err := os.Stat(src)
+	if err != nil {
 		return err
 	}
 	if !srcinfo.IsDir() {
-		if err = CopyFile(src, dst, style); err != nil {
-			fmt.Println(err)
-		}
-		return nil
+		return CopyFile(ctx, src, dst, style)
 	}
-	// dstPath := dst
-	lastPath := src[strings.LastIndex(src, "/")+1:]
-	dst += "/" + lastPath
-	// for i := 0; Exists(dst); i++ {
-	// 	dst = dstPath + "/" + lastPath + strconv.Itoa(i+1)
-	// }
-	if Exists(dst) {
-		if style == "skip" {
+	if Contains(src, dst) {
+		return fmt.Errorf("cannot copy %s into itself", src)
+	}
+	dst = filepath.Join(dst, filepath.Base(src))
+	if dstinfo, err := os.Stat(dst); err == nil {
+		if style == "skip" || os.SameFile(srcinfo, dstinfo) {
 			return nil
-		} else {
-			os.Remove(dst)
 		}
 	}
-	if err = os.MkdirAll(dst, srcinfo.Mode()); err != nil {
+	if err := os.MkdirAll(dst, srcinfo.Mode()); err != nil {
 		return err
 	}
-	if fds, err = ioutil.ReadDir(src); err != nil {
+	entries, err := os.ReadDir(src)
+	if err != nil {
 		return err
 	}
-	for _, fd := range fds {
-		srcfp := path.Join(src, fd.Name())
-		dstfp := dst // path.Join(dst, fd.Name())
+	var errs []error
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		path := filepath.Join(src, entry.Name())
+		if entry.Type()&os.ModeSymlink != 0 {
+			// Copy links to folders, and broken links, as links.
+			if info, err := os.Stat(path); err != nil || info.IsDir() {
+				errs = append(errs, copyLink(path, filepath.Join(dst, entry.Name())))
+				continue
+			}
+		}
+		errs = append(errs, CopyDir(ctx, path, dst, style))
+	}
+	return errors.Join(errs...)
+}
 
-		if fd.IsDir() {
-			if err = CopyDir(srcfp, dstfp, style); err != nil {
-				fmt.Println(err)
-			}
-		} else {
-			if err = CopyFile(srcfp, dstfp, style); err != nil {
-				fmt.Println(err)
-			}
-		}
+func copyLink(src, dst string) error {
+	target, err := os.Readlink(src)
+	if err != nil {
+		return err
 	}
-	return nil
+	if info, err := os.Lstat(dst); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		os.Remove(dst)
+	}
+	return os.Symlink(target, dst)
 }
 
 func WriteToPath(data []byte, path, name string) error {
@@ -340,7 +374,7 @@ func WriteToFullPath(data []byte, fullPath string, perm fs.FileMode) error {
 }
 
 // 最终拼接
-func SpliceFiles(dir, path string, length, startPoint int) error {
+func SpliceFiles(dir, path string, length int, startPoint int) error {
 	fullPath := path
 
 	if err := IsNotExistCreateFile(fullPath); err != nil {
